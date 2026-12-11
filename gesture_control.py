@@ -1,0 +1,365 @@
+
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+from pathlib import Path
+from sender import send_command
+
+# ==========================
+# SETTINGS
+# ==========================
+
+HOLD_TIME = 0.5
+RESET_TIME = 0.3
+MIN_CONFIDENCE = 0.75
+
+model_path = Path(__file__).parent / "gesture_recognizer.task"
+
+options = mp.tasks.vision.GestureRecognizerOptions(
+    base_options=mp.tasks.BaseOptions(
+        model_asset_buffer=model_path.read_bytes()
+    ),
+    running_mode=mp.tasks.vision.RunningMode.VIDEO,
+    num_hands=1
+)
+
+connections = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17)
+]
+
+# ==========================
+# FINGER ANGLE
+# ==========================
+
+def joint_angle(a, b, c):
+
+    ba = a - b
+    bc = c - b
+
+    denominator = np.linalg.norm(ba) * np.linalg.norm(bc)
+
+    if denominator < 1e-8:
+        return 0
+
+    cosine = np.dot(ba, bc) / denominator
+
+    return np.degrees(
+        np.arccos(np.clip(cosine, -1.0, 1.0))
+    )
+
+
+# ==========================
+# GESTURE CLASSIFICATION
+# ==========================
+
+
+def recognize_command(result, width, height):
+
+    if not result.hand_landmarks:
+        return "NONE"
+
+    if not result.hand_world_landmarks:
+        return "NONE"
+
+    hand = result.hand_landmarks[0]
+
+    world = np.array([
+        [lm.x, lm.y, lm.z]
+        for lm in result.hand_world_landmarks[0]
+    ])
+
+    # MediaPipe classification
+    gesture_name = "None"
+    confidence = 0.0
+
+    if result.gestures and result.gestures[0]:
+        category = result.gestures[0][0]
+        gesture_name = category.category_name
+        confidence = category.score
+
+    # Finger extension detection
+    def finger_extended(mcp, pip, dip, tip):
+
+        pip_angle = joint_angle(
+            world[mcp], world[pip], world[dip]
+        )
+
+        dip_angle = joint_angle(
+            world[pip], world[dip], world[tip]
+        )
+
+        return pip_angle > 140 and dip_angle > 135
+
+    index_open = finger_extended(5, 6, 7, 8)
+    middle_open = finger_extended(9, 10, 11, 12)
+    ring_open = finger_extended(13, 14, 15, 16)
+    pinky_open = finger_extended(17, 18, 19, 20)
+
+    open_fingers = sum([
+        index_open,
+        middle_open,
+        ring_open,
+        pinky_open
+    ])
+
+    # ==========================
+    # STOP
+    # ==========================
+
+    if open_fingers == 4:
+        return "STOP"
+
+    if (
+        gesture_name == "Open_Palm"
+        and confidence >= 0.55
+        and open_fingers >= 3
+    ):
+        return "STOP"
+
+    # ==========================
+    # LEFT AND RIGHT
+    # ==========================
+
+    if (
+        index_open
+        and not middle_open
+        and not ring_open
+        and not pinky_open
+    ):
+
+        dx = (hand[8].x - hand[5].x) * width
+        dy = (hand[8].y - hand[5].y) * height
+
+        # Estimate hand size
+        palm_size = np.hypot(
+            (hand[9].x - hand[0].x) * width,
+            (hand[9].y - hand[0].y) * height
+        )
+
+        # Mostly horizontal direction
+        if (
+            abs(dx) > 1.15 * abs(dy)
+            and abs(dx) > 0.35 * palm_size
+        ):
+
+            if dx < 0:
+                return "LEFT"
+            else:
+                return "RIGHT"
+
+    # ==========================
+    # FORWARD
+    # ==========================
+
+    if (
+        gesture_name == "Closed_Fist"
+        and confidence >= MIN_CONFIDENCE
+        and open_fingers == 0
+    ):
+        return "FORWARD"
+
+    return "NONE"
+
+# ==========================
+# CAMERA AND STATE
+# ==========================
+
+cap = cv2.VideoCapture(0)
+
+if not cap.isOpened():
+    raise RuntimeError("Camera not available")
+
+candidate = "NONE"
+candidate_since = time.monotonic()
+
+last_sent = "NONE"
+last_confirmed = "NONE"
+
+# ==========================
+# MAIN LOOP
+# ==========================
+
+try:
+
+    with mp.tasks.vision.GestureRecognizer.create_from_options(options) as recognizer:
+
+        while True:
+
+            success, frame = cap.read()
+
+            if not success:
+                break
+
+            frame = cv2.flip(frame, 1)
+
+            height, width = frame.shape[:2]
+
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=rgb
+            )
+
+            timestamp = time.monotonic_ns() // 1_000_000
+
+            result = recognizer.recognize_for_video(
+                mp_image, timestamp
+            )
+
+            command = recognize_command(
+                result, width, height
+            )
+
+            now = time.monotonic()
+
+            # Reset timer when gesture changes
+            if command != candidate:
+
+                candidate = command
+                candidate_since = now
+
+            elapsed = now - candidate_since
+
+            # Rearm after a neutral gesture
+            if candidate == "NONE":
+
+                progress = 0
+
+                if elapsed >= RESET_TIME:
+                    last_sent = "NONE"
+
+            else:
+
+                progress = min(elapsed / HOLD_TIME, 1.0)
+
+                # Confirm stable gesture only once
+                if elapsed >= HOLD_TIME:
+
+                    if candidate != last_sent:
+
+                        last_sent = candidate
+                        last_confirmed = candidate
+
+                        print(
+                            f"COMMAND CONFIRMED: {candidate}",
+                            flush=True
+                        )
+                        send_command(candidate)
+
+            # ==========================
+            # DRAW HAND
+            # ==========================
+
+            for hand in result.hand_landmarks:
+
+                points = [
+                    (int(lm.x * width), int(lm.y * height))
+                    for lm in hand
+                ]
+
+                for start, end in connections:
+
+                    cv2.line(
+                        frame,
+                        points[start],
+                        points[end],
+                        (0, 255, 0),
+                        2
+                    )
+
+                for point in points:
+
+                    cv2.circle(
+                        frame, point, 5,
+                        (0, 0, 255), -1
+                    )
+
+                # Index finger vector
+                cv2.arrowedLine(
+                    frame,
+                    points[5],
+                    points[8],
+                    (255, 255, 0),
+                    3
+                )
+
+            # ==========================
+            # USER INTERFACE
+            # ==========================
+
+            cv2.rectangle(
+                frame,
+                (0, 0),
+                (width, 135),
+                (25, 25, 25),
+                -1
+            )
+
+            cv2.putText(
+                frame,
+                f"Detected: {command}",
+                (15, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2
+            )
+
+            cv2.putText(
+                frame,
+                f"Last confirmed: {last_confirmed}",
+                (15, 65),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 0),
+                2
+            )
+
+            # Progress bar
+            bar_width = min(300, width - 30)
+
+            cv2.rectangle(
+                frame,
+                (15, 85),
+                (15 + bar_width, 105),
+                (75, 75, 75),
+                -1
+            )
+
+            cv2.rectangle(
+                frame,
+                (15, 85),
+                (15 + int(bar_width * progress), 105),
+                (0, 200, 0),
+                -1
+            )
+
+            cv2.putText(
+                frame,
+                f"Validation: {int(progress * 100)}%",
+                (15, 127),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                1
+            )
+
+            cv2.imshow(
+                "Remote Haptic Guide - Gesture Control",
+                frame
+            )
+
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+finally:
+
+    cap.release()
+    cv2.destroyAllWindows()

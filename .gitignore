@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE settings
+.vscode/
+
+# Credentials and API keys
+.env
+.env.*
+secrets.py
+
+# Logs
+*.log
+
+# Windows files
+Thumbs.db
+Desktop.ini
+
+# Downloaded MediaPipe model
+gesture_recognizer.task
