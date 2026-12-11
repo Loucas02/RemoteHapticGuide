@@ -180,6 +180,7 @@ candidate_since = time.monotonic()
 
 last_sent = "NONE"
 last_confirmed = "NONE"
+last_timestamp = -1
 
 # ==========================
 # MAIN LOOP
@@ -208,6 +209,8 @@ try:
             )
 
             timestamp = time.monotonic_ns() // 1_000_000
+            timestamp = max(timestamp, last_timestamp + 1)
+            last_timestamp = timestamp
 
             result = recognizer.recognize_for_video(
                 mp_image, timestamp
