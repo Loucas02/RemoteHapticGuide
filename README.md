@@ -4,13 +4,15 @@ A gesture-based remote navigation prototype that translates hand gestures into d
 
 **Academic project** · MSc in Human–Computer Interaction · University of Patras · Interactive Technologies · Academic year 2026–2027
 
-**Current status:** Working software prototype with a virtual haptic vest. Physical hardware integration and user evaluation are pending.
+**Current status (11 December 2026):** Working end-to-end software prototype using the official bHaptics SDK and Player Visualizer, with bidirectional UDP communication, heartbeat monitoring, emergency-stop logic and command acknowledgments. A custom virtual vest is also available as a standalone legacy simulator. Physical hardware testing, two-computer validation and participant evaluation are pending.
 
 ## 1. Project Overview
 
 The project explores how a human guide can communicate navigation instructions to a walker without relying on visual or verbal feedback. The guide performs hand gestures in front of a webcam. The system recognizes the gestures, validates their stability, transmits commands over UDP, and maps the commands to distinct haptic patterns.
 
-The intended final system uses a bHaptics TactSuit Pro vest. The current version includes a custom graphical simulator, allowing software development and end-to-end testing without access to the physical vest.
+The intended final system uses a bHaptics TactSuit Pro vest. Four custom patterns have been created in the official bHaptics Designer, mapped to events in the Developer Portal, deployed and successfully requested from Python. The official Player Visualizer has been used to verify visual playback without the physical vest.
+
+The earlier Tkinter simulator remains useful for standalone pattern demonstrations. Its original UDP interface and timing definitions have not yet been migrated to the current protocol. A unified simulation/hardware architecture is planned.
 
 The main design objective is to create distinct, intuitive haptic cues that can be recognized quickly and with minimal cognitive effort. This objective has not yet been validated with participants.
 
@@ -23,50 +25,63 @@ flowchart TD
         B --> C[Gesture classification]
         C --> D[0.5 s stability filter]
         D --> E[UDP sender]
+        K[Keyboard E - Emergency STOP] --> E
+        B --> H[Heartbeat and ACK polling]
+        H --> E
+        E --> L[ACK status and RTT logging]
     end
-    E -->|UDP commands| F
+    E -->|Commands and heartbeat| F
+    F -->|ACK with command ID and status| E
     subgraph Walker[Walker computer]
-        F[UDP receiver] --> G[Command-to-pattern mapping]
-        G --> H[Virtual TactSuit Pro]
-        G -.-> I[Physical TactSuit Pro - planned]
+        F[bHaptics UDP receiver] --> S[Watchdog and safety lock]
+        S --> G[Command-to-event mapping]
+        G --> I[Official bHaptics Python SDK]
+        I --> P[bHaptics Player]
+        P --> V[Official Visualizer - tested]
+        P -.-> T[Physical TactSuit Pro - pending validation]
     end
+    X[Custom Tkinter virtual vest - standalone legacy simulator]
 ```
 
-The current prototype runs both the guide and walker applications on the same computer using the loopback address `127.0.0.1` and UDP port `5005`. Communication between two separate computers remains to be tested.
+The current integrated prototype runs both applications on the same computer using `127.0.0.1` and UDP port `5005`. Communication between two separate computers remains to be tested. The active integrated receiver is `bhaptics_receiver.py`; the older `receiver.py` and `virtual_vest.py` are separate legacy tools, not simultaneous outputs of the current receiver.
 
 ## 3. Gesture Commands
 
-| Gesture | Command | Intended action |
+| Gesture / input | Command | Intended action |
 | --- | --- | --- |
 | Index finger pointing left | `LEFT` | Turn left |
 | Index finger pointing right | `RIGHT` | Turn right |
 | Open palm | `STOP` | Stop moving |
 | Closed fist | `FORWARD` | Move forward |
-| No hand or unrecognized gesture | `NONE` | No command transmitted |
+| No hand or unrecognized gesture | `NONE` | No directional command transmitted |
+| Keyboard `E` (camera window focused) | `EMERGENCY_STOP` | Request STOP and lock movement commands |
 
 The implementation combines the pretrained MediaPipe Gesture Recognizer with geometric rules based on hand landmarks. In particular, the vector between landmarks 5 (index finger base) and 8 (index fingertip) determines pointing direction in the mirrored camera frame. Joint angles help distinguish extended and folded fingers.
 
 ### Gesture validation
 
-- A recognized command must remain stable for at least 0.5 seconds before it is transmitted.
+- A recognized gesture command must remain stable for at least 0.5 seconds before it is transmitted.
 - Holding the same gesture does not continuously transmit duplicate commands.
 - A neutral state lasting at least 0.3 seconds rearms the previous command, allowing it to be issued again.
-- Invalid or unrecognized gestures do not generate UDP messages.
+- Invalid or unrecognized gestures do not generate directional commands; heartbeat messages continue during normal camera processing.
+- Video timestamps are generated using a monotonic clock and constrained to be strictly increasing, avoiding duplicate or non-increasing MediaPipe input timestamps.
 
-`NONE` is an internal recognition state, not a safety stop command.
+`NONE` is an internal recognition state, not a safety stop command. Emergency STOP bypasses gesture stability validation but depends on a responsive camera loop and keyboard focus.
 
 ## 4. Haptic Pattern Design
 
-The current patterns are initial design proposals implemented in the virtual vest. Left and right refer to the **wearer's** left and right sides.
+The official patterns were created in bHaptics Designer and deployed as four named events in the Developer Portal. Left and right refer to the **wearer's** intended left and right sides.
 
-| Command | Motor region | Temporal pattern | Nominal duration |
-| --- | --- | --- | ---: |
-| `LEFT` | Left side, front and back | Two 200 ms pulses, separated by a 150 ms pause | 550 ms |
-| `RIGHT` | Right side, front and back | Two 200 ms pulses, separated by a 150 ms pause | 550 ms |
-| `STOP` | Entire front panel | Continuous activation | 600 ms |
-| `FORWARD` | Back panel | Four consecutive rows, bottom to top, 150 ms per row | 600 ms |
+| Command | SDK event | Motor region | Temporal pattern | Nominal duration | Designed intensity |
+| --- | --- | --- | --- | ---: | ---: |
+| `LEFT` | `navigate_left` | Left side, front and back | Two 200 ms pulses, separated by a 160 ms pause | 560 ms | 70% |
+| `RIGHT` | `navigate_right` | Right side, front and back | Two 200 ms pulses, separated by a 160 ms pause | 560 ms | 70% |
+| `STOP` | `navigate_stop` | Entire front panel | Continuous activation | 600 ms | 80% |
+| `FORWARD` | `navigate_forward` | Back panel | Four consecutive rows, bottom to top, 160 ms per row | 640 ms | 70% |
 
-The simulator represents 32 motor locations, with 16 on the front and 16 on the back. The layout is schematic and is not an authoritative hardware motor-index map. Pattern intensity, timing, physical motor mapping, and perceptual distinguishability require validation with the actual vest.
+`EMERGENCY_STOP` and the connection-loss fail-safe use the same `navigate_stop` event as the ordinary STOP gesture. Their control behavior differs because they also activate a movement lock.
+
+The durations above reflect the official Designer patterns. The legacy Tkinter simulator uses the earlier 550 ms left/right patterns (150 ms pause) and 600 ms forward pattern (150 ms per row). Synchronizing these implementations is planned. The simulator represents 32 schematic motor locations, with 16 on the front and 16 on the back. Its layout is not an authoritative hardware motor-index map. The actual motor mapping, intensity, timing, comfort and perceptual distinguishability require validation with the physical vest.
 
 ## 5. Technologies
 
@@ -76,27 +91,37 @@ The simulator represents 32 motor locations, with 16 on the front and 16 on the 
 | OpenCV | Webcam capture and gesture visualization |
 | MediaPipe Tasks | Hand landmark tracking and pretrained gesture recognition |
 | NumPy | Vector and joint-angle calculations |
-| Python `socket` | UDP communication |
-| Tkinter | Virtual vest graphical interface and pattern animation |
+| Python `socket` | Bidirectional UDP communication |
+| Python `asyncio` | Asynchronous UDP receiver and SDK operations |
+| Python `time`, `uuid` | Timing, command IDs and ACK tracking |
+| Tkinter | Legacy virtual vest graphical interface and pattern animation |
+| `python-dotenv` | Local loading of bHaptics credentials |
+| `bhaptics-python` | Official Python SDK (`bhaptics_python` import) |
+| bHaptics Designer | Custom haptic pattern authoring |
+| bHaptics Developer Portal | Event mapping, application credentials and deployment |
+| bHaptics Player / Visualizer | Official SDK playback and visual verification |
 | Git & GitHub | Version control and team collaboration |
-| bHaptics SDK (planned) | Physical haptic vest integration |
 
 ## 6. Project Structure
 
 ```text
 RemoteHapticGuide/
-├── camera_test.py          # Webcam test
-├── hand_tracking.py         # Hand landmarks and gesture recognition test
-├── gesture_control.py       # Command classification, validation and transmission
-├── sender.py                # UDP sender
-├── receiver.py              # Standalone UDP receiver for console testing
-├── virtual_vest.py           # Graphical vest simulator and UDP receiver
+├── camera_test.py           # Webcam test
+├── hand_tracking.py         # Hand landmarks and recognition test
+├── gesture_control.py       # Recognition, validation, heartbeat and keyboard input
+├── sender.py                # UDP commands, ACK tracking, heartbeat and local lock
+├── receiver.py              # Legacy standalone console UDP receiver
+├── virtual_vest.py          # Legacy Tkinter vest simulator and UDP receiver
+├── bhaptics_test.py         # Independent official SDK event playback test
+├── bhaptics_receiver.py     # Integrated UDP/ACK receiver, safety logic and SDK
 ├── requirements.txt         # Python dependencies
 ├── .gitignore               # Local files excluded from version control
 └── README.md                # Project documentation
 ```
 
-The local virtual environment (`.venv/`) and the downloaded `gesture_recognizer.task` model are excluded from version control.
+Local-only files include `.venv/`, `.env` and `gesture_recognizer.task`. Do not commit credentials, the virtual environment or the downloaded model. The official Designer patterns and deployed event configuration currently reside in the bHaptics platform, not in this Git repository.
+
+Central configuration, shared haptic definitions, reusable gesture/safety modules and unified dashboards are planned; they are not part of this milestone.
 
 ## 7. Installation
 
@@ -109,7 +134,7 @@ git clone https://github.com/Loucas02/RemoteHapticGuide.git
 cd RemoteHapticGuide
 ```
 
-If the repository is private, access must first be granted by its owner.
+If the repository is private, access must first be granted by its owner. If the latest milestone is still on a development branch, switch to that branch after cloning or use the merged `main` branch once available.
 
 ### 7.2 Create a virtual environment
 
@@ -124,7 +149,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-These commands use the virtual environment directly and do not require changing PowerShell execution policies.
+These commands use the virtual environment directly and do not require changing PowerShell execution policies. The requirements must include `opencv-python`, `mediapipe`, `numpy`, `bhaptics-python` and `python-dotenv` (plus their resolved dependencies).
 
 ### 7.4 Download the MediaPipe model
 
@@ -136,83 +161,179 @@ curl.exe -L --fail "https://storage.googleapis.com/mediapipe-models/gesture_reco
 
 The model must be located in the same directory as `gesture_control.py` and `hand_tracking.py`.
 
-## 8. Running the Prototype
+### 7.5 Configure bHaptics
 
-### 8.1 Run the virtual vest
+1. Install and open the official [bHaptics Player](https://www.bhaptics.com/).
+2. Obtain authorized access to the team's deployed `RemoteHapticGuide` application, or create an equivalent application using the [Developer Portal](https://developer.bhaptics.com/) and [Designer](https://designer.bhaptics.com/).
+3. Ensure that the deployed application contains the four event identifiers listed in Section 4, with the appropriate patterns mapped to each event.
+4. Obtain the App ID and an authorized API key. Create a local `.env` file in the project root using the following template:
 
-Open a terminal in the project directory and run:
-
-```powershell
-.\.venv\Scripts\python.exe virtual_vest.py
+```dotenv
+BHAPTICS_APP_ID=your_app_id
+BHAPTICS_API_KEY=your_api_key
 ```
 
-The application displays front and back views of the virtual vest, 32 schematic motor indicators, manual test buttons, the last command, and a timestamped command history.
+Replace the placeholders with authorized credentials. Keep `.env` private and transfer credentials to authorized teammates only through a secure channel. Check that Git ignores the file:
+
+```powershell
+git check-ignore -v .env
+git ls-files -- .env
+```
+
+The first command should identify an ignore rule; the second should produce no output. Save and deploy any event changes in the Developer Portal before using them from Python. Do not share API keys in GitHub, screenshots or documentation.
+
+## 8. Running the Prototype
+
+### 8.1 Run the integrated receiver
+
+Open bHaptics Player and its Visualizer. In a terminal in the project directory, run:
+
+```powershell
+.\.venv\Scripts\python.exe bhaptics_receiver.py
+```
+
+The receiver initializes the SDK, listens on `127.0.0.1:5005` and waits for the guide heartbeat. No physical vest is needed for the verified Visualizer demonstration.
 
 ### 8.2 Run gesture control
 
-Open a second terminal in the same directory and run:
+Open a second terminal in the same directory:
 
 ```powershell
 .\.venv\Scripts\python.exe gesture_control.py
 ```
 
-Perform a supported gesture and hold it for at least 0.5 seconds. The corresponding haptic pattern should animate in the virtual vest.
+Hold a supported gesture for at least 0.5 seconds. The matching official event should be requested and displayed in the Visualizer. The sender terminal reports the ACK status and measured round-trip time.
 
-To stop gesture control, focus the camera window and press `Q`. Close the simulator window to stop the virtual vest.
+| Key | Action |
+| --- | --- |
+| `E` | Activate Emergency STOP and local movement lock |
+| `Q` | Close the gesture-control application |
+| `Ctrl+C` (receiver terminal) | Stop the receiver and close the SDK connection |
 
-### 8.3 Optional standalone tests
+The camera window must have focus for `E` and `Q`. After a safety lock, restarting the guide alone does not clear the receiver lock. For the current **software-only test procedure**, restart both applications after verifying that it is appropriate to resume. A dedicated reset and re-arming workflow is planned.
+
+### 8.3 Test official events independently
+
+```powershell
+.\.venv\Scripts\python.exe bhaptics_test.py
+```
+
+With Player open, use the test menu: `1` for LEFT, `2` for RIGHT, `3` for STOP, `4` for FORWARD, `5` to stop vibrations and `Q` to exit. Run independently of the integrated receiver.
+
+### 8.4 Run legacy tools independently
 
 ```powershell
 .\.venv\Scripts\python.exe camera_test.py
 .\.venv\Scripts\python.exe hand_tracking.py
 .\.venv\Scripts\python.exe receiver.py
+.\.venv\Scripts\python.exe virtual_vest.py
 ```
 
-Run these independently as needed. Do not run `receiver.py` and `virtual_vest.py` simultaneously: both listen on UDP port `5005`. Likewise, avoid running multiple webcam applications at the same time.
+Choose one tool at a time as appropriate. The Tkinter simulator has manual pattern buttons, front/back motor indicators and a timestamped history. The legacy UDP receivers expect plain command strings, not the current `CMD|id|command` protocol. Use the simulator's manual controls for now; it is not compatible with the current gesture sender until the planned refactoring.
 
-## 9. Development and Testing
+Do not run multiple UDP receivers on port `5005`, multiple webcam applications at the same time, or competing SDK playback scripts.
 
-An iterative approach was used to improve gesture recognition. The initial version was sensitive to finger bending, pointing direction, and hand orientation. The second version introduced more tolerant joint-angle thresholds, geometric open-palm detection, and a hand-size-relative pointing threshold.
+## 9. Communication, Safety and Development Testing
 
-The following results summarize initial developer-reported functional checks of the current prototype.
+### 9.1 UDP protocol
 
-| Subsystem | Successful checks | Total checks |
+| Message | Example | Direction |
+| --- | --- | --- |
+| Heartbeat | `HEARTBEAT` | Guide → receiver |
+| Locked heartbeat | `HEARTBEAT_LOCKED` | Guide → receiver |
+| Command | `CMD\|<unique-id>\|LEFT` | Guide → receiver |
+| Acknowledgment | `ACK\|<unique-id>\|REQUESTED` | Receiver → guide |
+
+Command IDs are generated with UUIDs. The sender matches returned ACKs to pending commands and checks for timeouts without blocking the camera loop. Movement commands are not automatically retransmitted.
+
+| Status | Meaning |
+| --- | --- |
+| `REQUESTED` | Receiver reports an accepted SDK playback request, or an emergency request already applied |
+| `BLOCKED_LOCKED` | Movement blocked by the receiver safety lock |
+| `BLOCKED_NO_LINK` | Movement blocked because the receiver has no active heartbeat |
+| `SDK_ERROR` | SDK request failure detected by the receiver |
+| `ACK TIMEOUT` | Sender did not receive/process a matching ACK within the configured timeout (local diagnostic, not a wire status) |
+
+The SDK request result and ACK do not confirm physical vibration, human perception or movement. The reported RTT includes transport, receiver processing, SDK request handling and sender polling; it is not the physical haptic response latency.
+
+### 9.2 Safety and reliability mechanisms
+
+| Mechanism | Current behavior |
+| --- | --- |
+| Heartbeat | Sent every 0.5 s from the camera processing loop while responsive |
+| Connection watchdog | Detects missing heartbeats after a nominal 2 s timeout |
+| Connection-loss fail-safe | Requests STOP and latches the receiver movement lock |
+| Emergency STOP | Keyboard `E` sends a dedicated command and latches the sender lock; receiver latches its own lock on receipt |
+| Locked heartbeat | Repeatedly communicates the emergency state even if the original emergency packet is lost |
+| Movement lock | Rejects LEFT, RIGHT and FORWARD; STOP remains available |
+| Reconnection | Restored heartbeat does not automatically clear the receiver lock |
+| SDK failure | Detected playback failures activate the receiver lock; a failed movement request triggers an attempted STOP |
+| ACK timeout | Reports missing confirmation after a nominal 1 s; does not yet automatically lock the guide |
+
+These are experimental software safeguards, not certified safety mechanisms. UDP does not guarantee delivery, order or uniqueness. The receiver does not yet implement robust command deduplication, packet freshness/session authentication or comprehensive loss/reordering handling. Watchdog and emergency processing can be delayed by SDK calls, and Bluetooth/physical vest disconnection is not yet monitored. No mechanism physically stops a walker. Receiver restart clears its in-memory lock; a controlled re-arming workflow is still needed.
+
+### 9.3 Development history and test results
+
+An iterative approach was used to improve gesture recognition. The initial version was sensitive to finger bending, pointing direction and hand orientation. The second version introduced more tolerant joint-angle thresholds, geometric open-palm detection and a hand-size-relative pointing threshold. Strictly increasing MediaPipe timestamps were subsequently added following a runtime timestamp error during integration; the developer reported successful operation after the fix.
+
+The following results summarize developer-reported functional checks through 11 December 2026:
+
+| Subsystem / test suite | Successful checks | Total checks |
 | --- | ---: | ---: |
 | Gesture recognition (version 2) | 12 | 12 |
-| UDP communication (local loopback) | 8 | 8 |
-| Virtual vest | 9 | 9 |
-| **Total** | **29** | **29** |
+| UDP communication (initial local loopback) | 8 | 8 |
+| Legacy virtual vest | 9 | 9 |
+| Official bHaptics SDK and Visualizer | 8 | 8 |
+| Heartbeat and connection-loss fail-safe | 9 | 9 |
+| ACK integration, RTT and emergency-lock regression | 12 | 12 |
+| **Total recorded checklist results** | **58** | **58** |
 
-The checks covered valid and invalid gestures, pointing with either hand, stability filtering, duplicate-command suppression, message reception, motor animations, automatic pattern completion, interruption by new commands, and command history.
+The latest checks included successful SDK initialization, all four official events, visual playback, shutdown, connection and reconnection handling, automatic STOP requests after guide shutdown, emergency locking, rejection of movement after restarting only the guide, ACK status, RTT and missing-ACK diagnostics. End-to-end camera-to-Visualizer operation was also reported successful, but no separate completed numerical checklist is included in the total.
 
-These are preliminary functional checks, not a formal accuracy benchmark, hardware validation, usability study, or evidence of safe real-world navigation.
+The count combines successive, partly overlapping manual test suites on the local development setup. It is not a formal accuracy benchmark, statistical reliability estimate, automated test-suite result, physical hardware validation, usability study or evidence of safe real-world navigation. Legacy simulator and initial UDP results refer to their earlier implementations, not compatibility with the current protocol.
 
 ## 10. Planned Evaluation
 
 The assignment requires comparing haptic guidance with spoken guidance using a fixed laboratory route with 3–4 obstacles and 3–5 pairs of participants.
 
-The primary planned measures are route completion time and number of obstacle contacts. Additional exploratory measures may include command interpretation errors, command repetitions, perceived ease of use, and participant feedback.
+The primary planned measures are route completion time and number of obstacle contacts. Additional exploratory measures may include command interpretation errors, command repetitions, perceived ease of use, participant feedback, safety interventions and command/ACK timing. Automated CSV logging and an evaluation dashboard are planned, not implemented.
 
 A proposed within-subjects design would allow each pair to experience both guidance conditions, with counterbalanced condition order where feasible. The final protocol will be established before data collection.
 
-Physical trials require prior hardware and safety validation, soft obstacles, an independent safety spotter, and immediate intervention when necessary. The current software prototype must not be used to guide a person who cannot see: UDP does not guarantee delivery, and connection-loss handling and emergency-stop mechanisms have not yet been implemented.
+Physical trials require prior hardware and safety validation, soft obstacles, an independent safety spotter with an independent means of stopping the participant, and immediate intervention when necessary. Do not use the current prototype to guide a person who cannot see. Complete controlled hardware checks, fault-injection tests and stationary perceptual pilot tests before considering supervised walking trials.
 
 ## 11. Roadmap
 
+### Completed software milestones
+
 - [x] Development environment and webcam setup
-- [x] MediaPipe hand tracking
-- [x] Four gesture commands and temporal validation
-- [x] Iterative refinement of gesture recognition
-- [x] Local UDP communication
-- [x] Initial haptic pattern design
-- [x] Virtual TactSuit Pro simulator
-- [x] Initial functional checks
-- [ ] Communication between two separate computers
-- [ ] Heartbeat, connection-loss handling and emergency-stop mechanisms
-- [ ] Shared haptic pattern definitions and hardware abstraction
-- [ ] Physical bHaptics TactSuit Pro integration
-- [ ] Hardware motor mapping and safety validation
-- [ ] Pilot testing and haptic pattern refinement
+- [x] MediaPipe hand tracking and four gesture commands
+- [x] Temporal validation, gesture refinement and timestamp fix
+- [x] Local UDP communication and initial functional checks
+- [x] Custom virtual TactSuit Pro simulator (legacy standalone tool)
+- [x] Official bHaptics Designer patterns and Developer Portal event deployment
+- [x] Python SDK integration and official Player Visualizer tests
+- [x] End-to-end gesture-to-official-Visualizer integration
+- [x] Heartbeat, connection-loss detection and fail-safe STOP prototype
+- [x] Emergency STOP and sender/receiver movement locks
+- [x] ACK protocol, timeout diagnostics and RTT measurement
+
+### Next software milestones
+
+- [ ] Central configuration and modular code refactoring
+- [ ] Shared haptic pattern definitions and simulation/SDK output abstraction
+- [ ] Migrate the legacy simulator to the current protocol
+- [ ] Guide and walker dashboards with connection and safety status
+- [ ] Controlled reset/re-arming and additional network/SDK fault handling
+- [ ] Evaluation dashboard, trial timing and CSV logging
+- [ ] Two-computer LAN communication and regression/fault-injection testing
+
+### Hardware and evaluation milestones
+
+- [ ] Connect and test the physical bHaptics TactSuit Pro
+- [ ] Validate motor mapping, direction, timing, intensity and device disconnection
+- [ ] Stationary perceptual pilot testing and pattern refinement
+- [ ] Validate safety procedures before supervised walking trials
 - [ ] Experimental comparison with spoken guidance
 - [ ] Results analysis, final report and presentation
 
@@ -228,7 +349,9 @@ Repository owner: [Loucas02](https://github.com/Loucas02). Additional contributo
 - [OpenCV](https://opencv.org/)
 - [Python Tkinter documentation](https://docs.python.org/3/library/tkinter.html)
 - [bHaptics Developer Documentation](https://dev-docs.bhaptics.com/)
+- [bHaptics Python SDK guide](https://dev-docs.bhaptics.com/sdk/python/guide)
 - [bHaptics Designer](https://designer.bhaptics.com/)
+- [bHaptics Developer Portal](https://developer.bhaptics.com/)
 
 ---
 
