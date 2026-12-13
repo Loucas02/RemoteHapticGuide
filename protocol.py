@@ -4,7 +4,9 @@ import json
 import time
 import uuid
 
-COMMANDS = ("LEFT", "RIGHT", "STOP", "FORWARD", "NONE")
+# EMERGENCY_STOP is latched: once the guide sends it, it keeps sending it
+# instead of its gesture state, and the vest stays on STOP until restarted.
+COMMANDS = ("LEFT", "RIGHT", "STOP", "FORWARD", "NONE", "EMERGENCY_STOP")
 
 HEARTBEAT_INTERVAL = 0.1
 CMD_TIMEOUT = 1.0

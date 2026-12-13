@@ -272,7 +272,10 @@ def mqtt_step(command, now):
                 f"({event[1].get('reason', '?')})"
             )
 
-    last_confirmed = tracker.update(command, now)
+    last_confirmed = (
+        "EMERGENCY_STOP" if estop_latched
+        else tracker.update(command, now)
+    )
 
     # Publishing from the frame loop means a frozen camera or recognizer
     # also stops the heartbeat, so the vest falls back to its safe state.
@@ -298,6 +301,7 @@ if MQTT_MODE:
 
     published_state = None
     last_publish = 0.0
+    estop_latched = False
 
     broker_text = "connecting..."
     vest_presence = "unknown"
@@ -492,8 +496,17 @@ try:
 
             key = cv2.waitKey(1) & 0xFF
 
-            if key == ord("e") and not MQTT_MODE:
-                send_emergency_stop()
+            if key == ord("e"):
+
+                if MQTT_MODE:
+                    if not estop_latched:
+                        estop_latched = True
+                        print(
+                            "EMERGENCY STOP - MOVEMENT LOCKED",
+                            flush=True
+                        )
+                else:
+                    send_emergency_stop()
 
             elif key == ord("q"):
                 break

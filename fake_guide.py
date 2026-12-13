@@ -20,6 +20,7 @@ KEYS = {
 
 HELP = """
   l / r / s / f / n   LEFT / RIGHT / STOP / FORWARD / NONE
+  e                   emergency stop (latched until restart)
   p                   pause or resume the heartbeat (simulates lost messages)
   x                   crash: exit without disconnecting (tests the Last Will)
   q                   quit cleanly
@@ -45,6 +46,7 @@ link = link_from_args(args, role="guide")
 encoder = CommandEncoder()
 
 state = "NONE"
+estop = False
 paused = False
 running = True
 
@@ -99,9 +101,16 @@ try:
         while True:
             key = input().strip().lower()
 
-            if key in KEYS:
+            if estop and key in KEYS:
+                print("emergency stop is latched; restart to clear",
+                      flush=True)
+            elif key in KEYS:
                 state = KEYS[key]
                 print(f"-> {state}", flush=True)
+            elif key == "e":
+                estop = True
+                state = "EMERGENCY_STOP"
+                print("-> EMERGENCY_STOP (latched)", flush=True)
             elif key == "p":
                 paused = not paused
                 print("heartbeat paused" if paused else "heartbeat resumed",
