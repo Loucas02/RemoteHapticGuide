@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mqtt_link import add_mqtt_arguments, link_from_args
 from protocol import CommandEncoder, HEARTBEAT_INTERVAL, HeldGestureTracker
+from config import HOLD_TIME, RESET_TIME
 
 # ==========================
 # SETTINGS
@@ -26,8 +27,6 @@ args = parser.parse_args()
 
 MQTT_MODE = args.mode == "mqtt"
 
-HOLD_TIME = 0.5
-RESET_TIME = 0.3
 MIN_CONFIDENCE = 0.75
 
 model_path = Path(__file__).parent / "gesture_recognizer.task"
@@ -196,6 +195,7 @@ candidate_since = time.monotonic()
 
 last_sent = "NONE"
 last_confirmed = "NONE"
+last_timestamp = -1
 
 # ==========================
 # SINGLE-COMPUTER MODE (UDP)
@@ -308,7 +308,11 @@ if MQTT_MODE:
 
 else:
 
-    from sender import send_command
+    from sender import (
+        send_command,
+        send_heartbeat,
+        send_emergency_stop
+    )
 
 # ==========================
 # MAIN LOOP
@@ -337,6 +341,8 @@ try:
             )
 
             timestamp = time.monotonic_ns() // 1_000_000
+            timestamp = max(timestamp, last_timestamp + 1)
+            last_timestamp = timestamp
 
             result = recognizer.recognize_for_video(
                 mp_image, timestamp
@@ -345,6 +351,9 @@ try:
             command = recognize_command(
                 result, width, height
             )
+
+            if not MQTT_MODE:
+                send_heartbeat()
 
             now = time.monotonic()
 
@@ -481,7 +490,12 @@ try:
                 frame
             )
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("e") and not MQTT_MODE:
+                send_emergency_stop()
+
+            elif key == ord("q"):
                 break
 
 finally:
