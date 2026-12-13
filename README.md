@@ -32,7 +32,10 @@ flowchart TD
     end
 ```
 
-The current prototype runs both the guide and walker applications on the same computer using the loopback address `127.0.0.1` and UDP port `5005`. Communication between two separate computers remains to be tested.
+The prototype has two modes, selected with `--mode` when starting each application:
+
+- **`single`** (default): guide and walker run on the same computer and communicate over UDP on `127.0.0.1:5005`. Each confirmed gesture is sent once as an event.
+- **`mqtt`**: guide and walker run on separate computers, possibly on different networks, and communicate through an MQTT broker (see [section 8.4](#84-two-computer-mode-mqtt)). The guide sends its current command state continuously, and the vest stops if it loses the guide.
 
 ## 3. Gesture Commands
 
@@ -90,7 +93,11 @@ RemoteHapticGuide/
 ├── gesture_control.py       # Command classification, validation and transmission
 ├── sender.py                # UDP sender
 ├── receiver.py              # Standalone UDP receiver for console testing
-├── virtual_vest.py           # Graphical vest simulator and UDP receiver
+├── virtual_vest.py          # Graphical vest simulator (UDP or MQTT)
+├── protocol.py              # MQTT mode: message format, topics, timing, state logic
+├── mqtt_link.py             # MQTT mode: broker connection, presence and reconnection
+├── fake_guide.py            # MQTT mode: test guide without a camera
+├── .env.example             # MQTT mode: broker settings template
 ├── requirements.txt         # Python dependencies
 ├── .gitignore               # Local files excluded from version control
 └── README.md                # Project documentation
@@ -170,6 +177,103 @@ To stop gesture control, focus the camera window and press `Q`. Close the simula
 
 Run these independently as needed. Do not run `receiver.py` and `virtual_vest.py` simultaneously: both listen on UDP port `5005`. Likewise, avoid running multiple webcam applications at the same time.
 
+### 8.4 Two-computer mode (MQTT)
+
+Both computers connect **outbound** to a cloud MQTT broker, so firewalls, NAT and Wi-Fi client isolation do not matter, and the two computers can be on different networks.
+
+#### Broker setup
+
+1. Create a free cluster on [HiveMQ Cloud](https://www.hivemq.com/products/mqtt-cloud-broker/) or [EMQX Cloud Serverless](https://www.emqx.com/en/cloud/serverless-mqtt).
+2. Create one username and password for the project in the cluster's access settings.
+3. Copy the cluster's host name and the **WebSocket over TLS** port and path from its overview page. On HiveMQ Cloud this is typically port `8884` with path `/mqtt`; on EMQX Serverless typically port `8084` with path `/mqtt`. Check the console, as these may change.
+
+Do not use a public test broker: anyone could publish `STOP` or `LEFT` to the vest.
+
+Supported broker URLs:
+
+| URL | Transport | Typical use |
+| --- | --- | --- |
+| `wss://host:port/mqtt` | WebSocket over TLS | Cloud broker; most likely to pass restrictive networks |
+| `mqtts://host:8883` | MQTT over TLS | Cloud broker when port 8883 is open |
+| `mqtt://localhost:1883` | Plain MQTT | Local Mosquitto broker for offline testing |
+| `ws://host:port/mqtt` | Plain WebSocket | Local testing only |
+
+Port `443` is used by default for `wss://` when no port is given, but free-tier brokers usually listen on other ports. If a university network blocks the broker's port, a phone hotspot is the simplest fallback.
+
+#### Configuration
+
+Copy `.env.example` to `.env` on **both** computers and fill in the broker URL, credentials and a session code. `.env` is ignored by Git, so credentials stay out of the repository. Environment variables of the same name override `.env`, and `--broker` / `--session` override both.
+
+```text
+HAPTIC_MQTT_BROKER=wss://xxxxxxxx.s1.eu.hivemq.cloud:8884/mqtt
+HAPTIC_MQTT_USERNAME=haptic
+HAPTIC_MQTT_PASSWORD=********
+HAPTIC_SESSION=ABC123
+```
+
+The session code pairs a guide with a vest: both must use the same code. It may contain letters, digits, `-` and `_`.
+
+#### Running
+
+Walker computer:
+
+```powershell
+.\.venv\Scripts\python.exe virtual_vest.py --mode mqtt
+```
+
+Guide computer:
+
+```powershell
+.\.venv\Scripts\python.exe gesture_control.py --mode mqtt
+```
+
+Either can start first. The guide's camera window shows the broker connection, whether the vest is online, and the vest's last reported state. The vest window shows the broker connection, whether the guide is online, the message delay and the number of rejected messages.
+
+#### Testing the vest without a camera
+
+`fake_guide.py` acts as the guide from a terminal:
+
+```powershell
+.\.venv\Scripts\python.exe fake_guide.py
+```
+
+Type `l`, `r`, `s`, `f` or `n` and press Enter to send LEFT, RIGHT, STOP, FORWARD or NONE. Type `p` to pause the heartbeat (simulates lost messages), `x` to exit without disconnecting (simulates a crash), and `q` to quit. `--script` cycles through all commands automatically.
+
+#### Behaviour in MQTT mode
+
+The guide publishes its **current command state** about 10 times per second and immediately on change. A command is active only while its gesture is held: it becomes active after being held for 0.5 s, and the state returns to `NONE` (no vibration, keep moving) 0.3 s after the hand is lowered.
+
+| State | Vest output |
+| --- | --- |
+| `LEFT` / `RIGHT` | The double pulse repeats about once per second |
+| `STOP` | The entire front panel vibrates continuously |
+| `FORWARD` | The back-panel wave plays once when the state begins |
+| `NONE` | No vibration |
+
+The vest switches to `STOP` and shows **LINK LOST** when:
+
+- no valid command has arrived for 1 s,
+- the guide is reported offline (clean exit, or the broker's Last Will after a crash),
+- the vest loses its broker connection, or
+- no guide has connected yet (shown as **WAITING FOR GUIDE**).
+
+It resumes following the guide as soon as fresh commands arrive. Both applications reconnect automatically with increasing delays (1–15 s).
+
+Commands carry a sequence number and timestamp. The vest drops out-of-order messages and messages more than 2 s old by the guide's clock. This assumes both computers have their clocks synchronised automatically. If they are not, every command is rejected and the vest stays stopped; `--max-age 0` disables the check.
+
+#### Topics
+
+For session `ABC123`:
+
+| Topic | Publisher | Content |
+| --- | --- | --- |
+| `haptic/ABC123/cmd` | Guide | `{"cmd": "LEFT", "seq": 42, "run": "…", "ts": …}`, QoS 0, not retained |
+| `haptic/ABC123/status` | Vest | State, zone, reason, delay, once per second and on change |
+| `haptic/ABC123/guide/online` | Guide | `online` / `offline`, retained, Last Will `offline` |
+| `haptic/ABC123/vest/online` | Vest | `online` / `offline`, retained, Last Will `offline` |
+
+Commands are deliberately not retained: a retained command from an earlier session could otherwise reach a vest that has just started.
+
 ## 9. Development and Testing
 
 An iterative approach was used to improve gesture recognition. The initial version was sensitive to finger bending, pointing direction, and hand orientation. The second version introduced more tolerant joint-angle thresholds, geometric open-palm detection, and a hand-size-relative pointing threshold.
@@ -195,7 +299,7 @@ The primary planned measures are route completion time and number of obstacle co
 
 A proposed within-subjects design would allow each pair to experience both guidance conditions, with counterbalanced condition order where feasible. The final protocol will be established before data collection.
 
-Physical trials require prior hardware and safety validation, soft obstacles, an independent safety spotter, and immediate intervention when necessary. The current software prototype must not be used to guide a person who cannot see: UDP does not guarantee delivery, and connection-loss handling and emergency-stop mechanisms have not yet been implemented.
+Physical trials require prior hardware and safety validation, soft obstacles, an independent safety spotter, and immediate intervention when necessary. The current software prototype must not be used to guide a person who cannot see. Single-computer mode (UDP) has no delivery guarantee or connection-loss handling. MQTT mode stops the vest when the link is lost, but this has only been checked in software, has not been validated with hardware or participants, and there is still no independent emergency stop.
 
 ## 11. Roadmap
 
@@ -207,8 +311,9 @@ Physical trials require prior hardware and safety validation, soft obstacles, an
 - [x] Initial haptic pattern design
 - [x] Virtual TactSuit Pro simulator
 - [x] Initial functional checks
-- [ ] Communication between two separate computers
-- [ ] Heartbeat, connection-loss handling and emergency-stop mechanisms
+- [x] Communication between two computers via MQTT (tested on one machine with a local broker; not yet across two computers or with a cloud broker)
+- [x] Heartbeat and connection-loss handling (MQTT mode)
+- [ ] Independent emergency-stop mechanism
 - [ ] Shared haptic pattern definitions and hardware abstraction
 - [ ] Physical bHaptics TactSuit Pro integration
 - [ ] Hardware motor mapping and safety validation

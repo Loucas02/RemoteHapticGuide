@@ -1,11 +1,42 @@
 
+import argparse
+import time
 import tkinter as tk
 import socket
 from datetime import datetime
 
+from mqtt_link import add_mqtt_arguments, link_from_args
+from protocol import (
+    CMD_TIMEOUT,
+    MAX_MESSAGE_AGE,
+    STATUS_INTERVAL,
+    CommandFilter,
+    decode_command,
+)
+
 # ==========================
 # SETTINGS
 # ==========================
+
+parser = argparse.ArgumentParser(description="Walker: virtual vest")
+parser.add_argument(
+    "--mode",
+    choices=["single", "mqtt"],
+    default="single",
+    help="single: UDP from a guide on this computer (default); "
+         "mqtt: through a broker from a guide on another computer",
+)
+add_mqtt_arguments(parser)
+parser.add_argument(
+    "--max-age",
+    type=float,
+    default=MAX_MESSAGE_AGE,
+    help="Reject commands older than this many seconds by the guide's "
+         f"clock; 0 disables (default: {MAX_MESSAGE_AGE})",
+)
+args = parser.parse_args()
+
+MQTT_MODE = args.mode == "mqtt"
 
 HOST = "127.0.0.1"
 PORT = 5005
@@ -21,16 +52,25 @@ TEXT = "#F1F5F9"
 # UDP CONNECTION
 # ==========================
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind((HOST, PORT))
-sock.setblocking(False)
+if MQTT_MODE:
+
+    link = link_from_args(args, role="vest")
+
+else:
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((HOST, PORT))
+    sock.setblocking(False)
 
 # ==========================
 # MAIN WINDOW
 # ==========================
 
 root = tk.Tk()
-root.title("Remote Haptic Guide - Virtual TactSuit Pro")
+root.title(
+    "Remote Haptic Guide - Virtual TactSuit Pro"
+    + (" (MQTT)" if MQTT_MODE else "")
+)
 root.geometry("850x760")
 root.configure(bg=BG)
 
@@ -205,6 +245,17 @@ status_label = tk.Label(
 )
 status_label.pack(pady=5)
 
+connection_label = tk.Label(
+    root,
+    text="",
+    font=("Segoe UI", 10),
+    bg=BG,
+    fg="#94A3B8"
+)
+
+if MQTT_MODE:
+    connection_label.pack(pady=(0, 5))
+
 
 def clear_motors():
 
@@ -291,7 +342,11 @@ def activate_command(command, source="UDP"):
 # ==========================
 
 buttons = tk.Frame(root, bg=BG)
-buttons.pack(pady=10)
+
+# In MQTT mode the guide's heartbeat would override a manual command
+# within 100 ms; use fake_guide.py to test patterns instead.
+if not MQTT_MODE:
+    buttons.pack(pady=10)
 
 for command in ["LEFT", "RIGHT", "STOP", "FORWARD"]:
 
@@ -359,16 +414,233 @@ def receive_udp():
 
 
 # ==========================
+# MQTT MODE: STATE PLAYBACK
+# ==========================
+
+LOOP_GAP = 450
+
+# (steps, repeat). A step duration of None holds the motors on.
+STATE_PATTERNS = {
+    "LEFT": (patterns["LEFT"] + [([], LOOP_GAP)], True),
+    "RIGHT": (patterns["RIGHT"] + [([], LOOP_GAP)], True),
+    "STOP": ([(ALL_FRONT, None)], False),
+    "FORWARD": (patterns["FORWARD"], False),
+    "NONE": ([], False),
+}
+
+ZONES = {
+    "LEFT": "left",
+    "RIGHT": "right",
+    "STOP": "front",
+    "FORWARD": "back",
+    "NONE": "none",
+}
+
+playing = None
+
+
+def play_state_step(state, index):
+
+    global animation_job
+
+    animation_job = None
+    clear_motors()
+
+    steps, repeat = STATE_PATTERNS[state]
+
+    if index >= len(steps):
+
+        if not repeat or not steps:
+            return
+
+        index = 0
+
+    active_motors, duration = steps[index]
+
+    color = STOP_COLOR if state == "STOP" else ACTIVE
+
+    for motor in active_motors:
+        canvas.itemconfig(motor, fill=color)
+
+    if duration is not None:
+        animation_job = root.after(
+            duration,
+            lambda: play_state_step(state, index + 1)
+        )
+
+
+def set_state(state, reason):
+    """Plays the pattern for a state; repeated calls with the same state
+    leave the running pattern alone."""
+
+    global animation_job, playing
+
+    if (state, reason) == playing:
+        return
+
+    state_changed = playing is None or state != playing[0]
+    playing = (state, reason)
+
+    safe = reason != "guide"
+
+    if safe:
+        label = "WAITING FOR GUIDE" if reason == "waiting for guide" \
+            else "LINK LOST - STOP"
+        command_label.config(text=label, fg=STOP_COLOR)
+    else:
+        command_label.config(
+            text=state,
+            fg=STOP_COLOR if state == "STOP" else ACTIVE
+        )
+
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    log.insert(
+        0,
+        f"[{timestamp}] {'SAFE' if safe else 'MQTT'}: {state} ({reason})"
+    )
+
+    if log.size() > 100:
+        log.delete(100, tk.END)
+
+    publish_status()
+
+    if not state_changed:
+        return
+
+    if animation_job is not None:
+        root.after_cancel(animation_job)
+        animation_job = None
+
+    status_label.config(text=f"Status: {ZONES[state]} zone")
+    play_state_step(state, 0)
+
+
+# ==========================
+# MQTT MODE: SAFETY
+# ==========================
+
+broker_connected = False
+guide_presence = "unknown"
+guide_state = "NONE"
+last_cmd_time = None
+rejected = 0
+latency_ms = None
+last_status_time = 0.0
+command_filter = CommandFilter(max_age=args.max_age)
+
+def target_state(now):
+
+    if not broker_connected:
+        return "STOP", "broker disconnected"
+
+    if guide_presence == "offline":
+        return "STOP", "guide offline"
+
+    if last_cmd_time is None:
+        return "STOP", "waiting for guide"
+
+    if now - last_cmd_time > CMD_TIMEOUT:
+        return "STOP", "no commands from guide"
+
+    return guide_state, "guide"
+
+
+def publish_status():
+
+    global last_status_time
+
+    if not MQTT_MODE or playing is None:
+        return
+
+    state, reason = playing
+
+    link.publish_status({
+        "state": state,
+        "zone": ZONES[state],
+        "reason": reason,
+        "ok": reason == "guide",
+        "battery": None,
+        "latency_ms": latency_ms,
+    })
+
+    last_status_time = time.monotonic()
+
+
+def handle_command(payload):
+
+    global guide_state, last_cmd_time, rejected, latency_ms
+
+    message = decode_command(payload)
+
+    if message is None:
+        rejected += 1
+        return
+
+    accepted, _ = command_filter.accept(message)
+
+    if not accepted:
+        rejected += 1
+        return
+
+    guide_state = message["cmd"]
+    last_cmd_time = time.monotonic()
+    latency_ms = round((time.time() - message["ts"]) * 1000)
+
+
+def receive_mqtt():
+
+    global broker_connected, guide_presence
+
+    for event in link.poll():
+
+        if event[0] == "connection":
+            broker_connected = event[1]
+
+        elif event[0] == "presence":
+            guide_presence = event[1]
+
+        elif event[0] == "cmd":
+            handle_command(event[1])
+
+    now = time.monotonic()
+
+    set_state(*target_state(now))
+
+    if now - last_status_time >= STATUS_INTERVAL:
+        publish_status()
+
+    connection_label.config(
+        text=(
+            f"Broker: {'connected' if broker_connected else 'disconnected'}"
+            f" ({link.describe()}) | Guide: {guide_presence}"
+            f" | Delay: {latency_ms if latency_ms is not None else '-'} ms"
+            f" | Rejected: {rejected}"
+        )
+    )
+
+    root.after(20, receive_mqtt)
+
+
+# ==========================
 # CLEAN EXIT
 # ==========================
 
 def close_app():
 
-    sock.close()
+    if MQTT_MODE:
+        link.close()
+    else:
+        sock.close()
+
     root.destroy()
 
 
 root.protocol("WM_DELETE_WINDOW", close_app)
 
-receive_udp()
+if MQTT_MODE:
+    link.start()
+    receive_mqtt()
+else:
+    receive_udp()
+
 root.mainloop()

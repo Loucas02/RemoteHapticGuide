@@ -13,6 +13,7 @@ __pycache__/
 # Credentials and API keys
 .env
 .env.*
+!.env.example
 secrets.py
 
 # Logs
