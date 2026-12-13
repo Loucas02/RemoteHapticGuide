@@ -4,7 +4,7 @@ A gesture-based remote navigation prototype that translates hand gestures into d
 
 **Academic project** · MSc in Human–Computer Interaction · University of Patras · Interactive Technologies · Academic year 2026–2027
 
-**Current status (11 December 2026):** Working end-to-end software prototype using the official bHaptics SDK and Player Visualizer, with bidirectional UDP communication, heartbeat monitoring, emergency-stop logic and command acknowledgments. A custom virtual vest is also available as a standalone legacy simulator. Physical hardware testing, two-computer validation and participant evaluation are pending.
+**Current status (13 December 2026):** Working end-to-end software prototype. The guide and walker can run on one computer (UDP, with heartbeat, acknowledgments and emergency-stop locks) or on two computers (MQTT through a cloud broker, with heartbeat, link-loss STOP and a latched emergency stop). The walker application drives a virtual on-screen vest, the real vest through the official bHaptics SDK, or both. Physical hardware testing and participant evaluation are pending.
 
 ## 1. Project Overview
 
@@ -12,7 +12,7 @@ The project explores how a human guide can communicate navigation instructions t
 
 The intended final system uses a bHaptics TactSuit Pro vest. Four custom patterns have been created in the official bHaptics Designer, mapped to events in the Developer Portal, deployed and successfully requested from Python. The official Player Visualizer has been used to verify visual playback without the physical vest.
 
-The earlier Tkinter simulator remains useful for standalone pattern demonstrations. Its original UDP interface and timing definitions have not yet been migrated to the current protocol. A unified simulation/hardware architecture is planned.
+The Tkinter virtual vest and the bHaptics SDK are two outputs of the same walker application (`virtual_vest.py --output virtual|bhaptics|both`), so the full system can be tested without the physical vest or the bHaptics Player.
 
 The main design objective is to create distinct, intuitive haptic cues that can be recognized quickly and with minimal cognitive effort. This objective has not yet been validated with participants.
 
@@ -30,25 +30,31 @@ flowchart TD
         H --> E
         E --> L[ACK status and RTT logging]
     end
-    E -->|Commands and heartbeat| F
-    F -->|ACK with command ID and status| E
+    E -->|single: UDP commands, heartbeat, ACK| F
+    E -->|mqtt: state + heartbeat via broker| F
     subgraph Walker[Walker computer]
-        F[bHaptics UDP receiver] --> S[Watchdog and safety lock]
-        S --> G[Command-to-event mapping]
+        F[virtual_vest.py receiver] --> S[Watchdog and safety lock]
+        S --> G[Output switch --output]
+        G --> X[On-screen virtual vest]
         G --> I[Official bHaptics Python SDK]
         I --> P[bHaptics Player]
         P --> V[Official Visualizer - tested]
         P -.-> T[Physical TactSuit Pro - pending validation]
     end
-    X[Custom Tkinter virtual vest - standalone legacy simulator]
 ```
 
 The prototype has two modes, selected with `--mode` when starting each application:
 
 - **`single`** (default): guide and walker run on the same computer and communicate over UDP on `127.0.0.1:5005`. Each confirmed gesture is sent once as an event.
-- **`mqtt`**: guide and walker run on separate computers, possibly on different networks, and communicate through an MQTT broker (see [section 8.4](#85-two-computer-mode-mqtt)). The guide sends its current command state continuously, and the vest stops if it loses the guide.
+- **`mqtt`**: guide and walker run on separate computers, possibly on different networks, and communicate through an MQTT broker (see [section 8.5](#85-two-computer-mode-mqtt)). The guide sends its current command state continuously, and the vest stops if it loses the guide.
 
-In single mode, the integrated receiver is `bhaptics_receiver.py`; the older `receiver.py` is a separate legacy tool.
+The walker application, `virtual_vest.py`, also selects its output with `--output`:
+
+- **`virtual`** (default): on-screen vest only. No bHaptics account, Player or vest needed.
+- **`bhaptics`**: the real vest through the bHaptics SDK and Player (needs the credentials in Section 7.5).
+- **`both`**: both at once, for example to watch the on-screen vest while testing the real one.
+
+Modes and outputs combine freely, e.g. `virtual_vest.py --mode mqtt --output both`. The older `receiver.py` is a separate legacy console tool that only understands plain command strings.
 
 ## 3. Gesture Commands
 
@@ -86,7 +92,7 @@ The official patterns were created in bHaptics Designer and deployed as four nam
 
 `EMERGENCY_STOP` and the connection-loss fail-safe use the same `navigate_stop` event as the ordinary STOP gesture. Their control behavior differs because they also activate a movement lock.
 
-The durations above reflect the official Designer patterns. The legacy Tkinter simulator uses the earlier 550 ms left/right patterns (150 ms pause) and 600 ms forward pattern (150 ms per row). Synchronizing these implementations is planned. The simulator represents 32 schematic motor locations, with 16 on the front and 16 on the back. Its layout is not an authoritative hardware motor-index map. The actual motor mapping, intensity, timing, comfort and perceptual distinguishability require validation with the physical vest.
+The durations above reflect the official Designer patterns. The on-screen virtual vest uses the earlier 550 ms left/right patterns (150 ms pause) and 600 ms forward pattern (150 ms per row). Synchronizing these implementations is planned. The simulator represents 32 schematic motor locations, with 16 on the front and 16 on the back. Its layout is not an authoritative hardware motor-index map. The actual motor mapping, intensity, timing, comfort and perceptual distinguishability require validation with the physical vest.
 
 ## 5. Technologies
 
@@ -99,7 +105,8 @@ The durations above reflect the official Designer patterns. The legacy Tkinter s
 | Python `socket` | Bidirectional UDP communication |
 | Python `asyncio` | Asynchronous UDP receiver and SDK operations |
 | Python `time`, `uuid` | Timing, command IDs and ACK tracking |
-| Tkinter | Legacy virtual vest graphical interface and pattern animation |
+| Tkinter | Walker window and virtual vest pattern animation |
+| `paho-mqtt` | Two-computer mode through an MQTT broker |
 | `python-dotenv` | Local loading of bHaptics credentials |
 | `bhaptics-python` | Official Python SDK (`bhaptics_python` import) |
 | bHaptics Designer | Custom haptic pattern authoring |
@@ -116,9 +123,9 @@ RemoteHapticGuide/
 ├── gesture_control.py       # Recognition, validation, heartbeat and keyboard input
 ├── sender.py                # Single mode: UDP commands, ACK tracking, heartbeat and local lock
 ├── receiver.py              # Legacy standalone console UDP receiver
-├── virtual_vest.py          # Graphical vest simulator (UDP or MQTT)
+├── virtual_vest.py          # Walker app: receiver, safety logic, virtual and/or real vest output
+├── haptic_output.py         # bHaptics SDK output (async SDK on a background thread)
 ├── bhaptics_test.py         # Independent official SDK event playback test
-├── bhaptics_receiver.py     # Single mode: integrated UDP/ACK receiver, safety logic and SDK
 ├── config.py                # Central configuration (network, timing, events)
 ├── protocol.py              # MQTT mode: message format, topics, timing, state logic
 ├── mqtt_link.py             # MQTT mode: broker connection, presence and reconnection
@@ -194,15 +201,19 @@ The first command should identify an ignore rule; the second should produce no o
 
 ## 8. Running the Prototype
 
-### 8.1 Run the integrated receiver
+### 8.1 Run the walker application
 
-Open bHaptics Player and its Visualizer. In a terminal in the project directory, run:
+In a terminal in the project directory, run one of:
 
 ```powershell
-.\.venv\Scripts\python.exe bhaptics_receiver.py
+.\.venv\Scripts\python.exe virtual_vest.py                     # on-screen vest only
+.\.venv\Scripts\python.exe virtual_vest.py --output bhaptics   # real vest via SDK
+.\.venv\Scripts\python.exe virtual_vest.py --output both       # both
 ```
 
-The receiver initializes the SDK, listens on `127.0.0.1:5005` and waits for the guide heartbeat. No physical vest is needed for the verified Visualizer demonstration.
+For `bhaptics` and `both`, open bHaptics Player (and its Visualizer, if no physical vest is connected) first. The application initializes the SDK, listens on `127.0.0.1:5005` and waits for the guide heartbeat. Its window shows the link state, any safety lock, the SDK health and a command history.
+
+The manual LEFT / RIGHT / STOP / FORWARD buttons (single mode only) play a pattern on the selected outputs directly. They are a local test tool and bypass the link check and safety lock.
 
 ### 8.2 Run gesture control
 
@@ -218,7 +229,7 @@ Hold a supported gesture for at least 0.5 seconds. The matching official event s
 | --- | --- |
 | `E` | Activate Emergency STOP and local movement lock |
 | `Q` | Close the gesture-control application |
-| `Ctrl+C` (receiver terminal) | Stop the receiver and close the SDK connection |
+| Close the vest window | Stop the walker application and close the SDK connection |
 
 The camera window must have focus for `E` and `Q`. After a safety lock, restarting the guide alone does not clear the receiver lock. For the current **software-only test procedure**, restart both applications after verifying that it is appropriate to resume. A dedicated reset and re-arming workflow is planned.
 
@@ -228,18 +239,17 @@ The camera window must have focus for `E` and `Q`. After a safety lock, restarti
 .\.venv\Scripts\python.exe bhaptics_test.py
 ```
 
-With Player open, use the test menu: `1` for LEFT, `2` for RIGHT, `3` for STOP, `4` for FORWARD, `5` to stop vibrations and `Q` to exit. Run independently of the integrated receiver.
+With Player open, use the test menu: `1` for LEFT, `2` for RIGHT, `3` for STOP, `4` for FORWARD, `5` to stop vibrations and `Q` to exit. Run independently of the walker application.
 
-### 8.4 Run legacy tools independently
+### 8.4 Run other tools independently
 
 ```powershell
 .\.venv\Scripts\python.exe camera_test.py
 .\.venv\Scripts\python.exe hand_tracking.py
 .\.venv\Scripts\python.exe receiver.py
-.\.venv\Scripts\python.exe virtual_vest.py
 ```
 
-Choose one tool at a time as appropriate. The Tkinter simulator has manual pattern buttons, front/back motor indicators and a timestamped history. The legacy UDP receivers expect plain command strings, not the current `CMD|id|command` protocol. Use the simulator's manual controls for now; it is not compatible with the current gesture sender until the planned refactoring.
+Choose one tool at a time as appropriate. The legacy `receiver.py` expects plain command strings, not the current `CMD|id|command` protocol.
 
 Do not run multiple UDP receivers on port `5005`, multiple webcam applications at the same time, or competing SDK playback scripts.
 
@@ -281,7 +291,7 @@ The session code pairs a guide with a vest: both must use the same code. It may 
 
 #### Running
 
-Walker computer:
+Walker computer (add `--output bhaptics` or `--output both` for the real vest):
 
 ```powershell
 .\.venv\Scripts\python.exe virtual_vest.py --mode mqtt
@@ -303,7 +313,7 @@ Either can start first. The guide's camera window shows the broker connection, w
 .\.venv\Scripts\python.exe fake_guide.py
 ```
 
-Type `l`, `r`, `s`, `f` or `n` and press Enter to send LEFT, RIGHT, STOP, FORWARD or NONE. Type `p` to pause the heartbeat (simulates lost messages), `x` to exit without disconnecting (simulates a crash), and `q` to quit. `--script` cycles through all commands automatically.
+Type `l`, `r`, `s`, `f` or `n` and press Enter to send LEFT, RIGHT, STOP, FORWARD or NONE. Type `e` for a latched emergency stop, `p` to pause the heartbeat (simulates lost messages), `x` to exit without disconnecting (simulates a crash), and `q` to quit. `--script` cycles through all commands automatically.
 
 #### Behaviour in MQTT mode
 
@@ -316,6 +326,8 @@ The guide publishes its **current command state** about 10 times per second and 
 | `FORWARD` | The back-panel wave plays once when the state begins |
 | `NONE` | No vibration |
 
+With `--output bhaptics` or `both`, the SDK event for the state is requested when the state begins and requested again while it is held: LEFT / RIGHT about once per second, STOP back to back so that it feels continuous, and FORWARD once.
+
 The vest switches to `STOP` and shows **LINK LOST** when:
 
 - no valid command has arrived for 1 s,
@@ -324,6 +336,8 @@ The vest switches to `STOP` and shows **LINK LOST** when:
 - no guide has connected yet (shown as **WAITING FOR GUIDE**).
 
 It resumes following the guide as soon as fresh commands arrive. Both applications reconnect automatically with increasing delays (1–15 s).
+
+**Emergency stop:** pressing `E` in the guide's camera window latches the guide, which then publishes `EMERGENCY_STOP` as its state instead of its gestures. Because it is repeated with every heartbeat, a single lost message does not matter. On receipt the vest shows **EMERGENCY STOP - LOCKED** and holds STOP until the vest application is restarted, even if the guide disconnects or reconnects. Restart both applications to clear it.
 
 Commands carry a sequence number and timestamp. The vest drops out-of-order messages and messages more than 2 s old by the guide's clock. This assumes both computers have their clocks synchronised automatically. If they are not, every command is rejected and the vest stays stopped; `--max-age 0` disables the check.
 
@@ -334,7 +348,7 @@ For session `ABC123`:
 | Topic | Publisher | Content |
 | --- | --- | --- |
 | `haptic/ABC123/cmd` | Guide | `{"cmd": "LEFT", "seq": 42, "run": "…", "ts": …}`, QoS 0, not retained |
-| `haptic/ABC123/status` | Vest | State, zone, reason, delay, once per second and on change |
+| `haptic/ABC123/status` | Vest | State, zone, reason, emergency lock, output, SDK health, delay, once per second and on change |
 | `haptic/ABC123/guide/online` | Guide | `online` / `offline`, retained, Last Will `offline` |
 | `haptic/ABC123/vest/online` | Vest | `online` / `offline`, retained, Last Will `offline` |
 
@@ -417,23 +431,23 @@ Physical trials require prior hardware and safety validation, soft obstacles, an
 - [x] MediaPipe hand tracking and four gesture commands
 - [x] Temporal validation, gesture refinement and timestamp fix
 - [x] Local UDP communication and initial functional checks
-- [x] Custom virtual TactSuit Pro simulator (legacy standalone tool)
+- [x] Custom virtual TactSuit Pro simulator
 - [x] Official bHaptics Designer patterns and Developer Portal event deployment
 - [x] Python SDK integration and official Player Visualizer tests
 - [x] End-to-end gesture-to-official-Visualizer integration
 - [x] Heartbeat, connection-loss detection and fail-safe STOP prototype
 - [x] Emergency STOP and sender/receiver movement locks
 - [x] ACK protocol, timeout diagnostics and RTT measurement
+- [x] Two-computer communication via MQTT (cloud broker), with heartbeat, link-loss STOP and latched emergency stop
+- [x] Unified walker application with virtual, SDK or combined output in both modes
 
 ### Next software milestones
 
-- [ ] Central configuration and modular code refactoring
-- [ ] Shared haptic pattern definitions and simulation/SDK output abstraction
-- [ ] Migrate the legacy simulator to the current protocol
+- [ ] Move MQTT timing values into the central configuration
+- [ ] Shared haptic pattern definitions (virtual vest timings still differ slightly from the Designer patterns)
 - [ ] Guide and walker dashboards with connection and safety status
 - [ ] Controlled reset/re-arming and additional network/SDK fault handling
 - [ ] Evaluation dashboard, trial timing and CSV logging
-- [x] Two-computer communication via MQTT (cloud broker), with heartbeat and link-loss STOP
 - [ ] Regression/fault-injection testing
 
 ### Hardware and evaluation milestones
