@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
+import certifi
 import paho.mqtt.client as mqtt
 
 from protocol import topics
@@ -118,7 +119,9 @@ class MqttLink:
         if use_ws:
             self.client.ws_set_options(path=url.path or "/mqtt")
         if use_tls:
-            self.client.tls_set()
+            # certifi's bundle, because python.org and uv Python builds on
+            # macOS do not see the system's trusted certificates.
+            self.client.tls_set(ca_certs=certifi.where())
         if username:
             self.client.username_pw_set(username, password)
 
