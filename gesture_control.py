@@ -1,17 +1,32 @@
 
+import argparse
 import cv2
 import mediapipe as mp
 import numpy as np
 import time
 from pathlib import Path
-from sender import send_command
+
+from mqtt_link import add_mqtt_arguments, link_from_args
+from protocol import CommandEncoder, HEARTBEAT_INTERVAL, HeldGestureTracker
+from config import HOLD_TIME, RESET_TIME
 
 # ==========================
 # SETTINGS
 # ==========================
 
-HOLD_TIME = 0.5
-RESET_TIME = 0.3
+parser = argparse.ArgumentParser(description="Guide: gesture control")
+parser.add_argument(
+    "--mode",
+    choices=["single", "mqtt"],
+    default="single",
+    help="single: UDP to a vest on this computer (default); "
+         "mqtt: through a broker to a vest on another computer",
+)
+add_mqtt_arguments(parser)
+args = parser.parse_args()
+
+MQTT_MODE = args.mode == "mqtt"
+
 MIN_CONFIDENCE = 0.75
 
 model_path = Path(__file__).parent / "gesture_recognizer.task"
@@ -180,6 +195,128 @@ candidate_since = time.monotonic()
 
 last_sent = "NONE"
 last_confirmed = "NONE"
+last_timestamp = -1
+
+# ==========================
+# SINGLE-COMPUTER MODE (UDP)
+# ==========================
+
+def single_step(command, now):
+    """Sends each confirmed command once, as one event."""
+
+    global candidate, candidate_since, last_sent, last_confirmed
+
+    # Reset timer when gesture changes
+    if command != candidate:
+
+        candidate = command
+        candidate_since = now
+
+    elapsed = now - candidate_since
+
+    # Rearm after a neutral gesture
+    if candidate == "NONE":
+
+        progress = 0
+
+        if elapsed >= RESET_TIME:
+            last_sent = "NONE"
+
+    else:
+
+        progress = min(elapsed / HOLD_TIME, 1.0)
+
+        # Confirm stable gesture only once
+        if elapsed >= HOLD_TIME:
+
+            if candidate != last_sent:
+
+                last_sent = candidate
+                last_confirmed = candidate
+
+                print(
+                    f"COMMAND CONFIRMED: {candidate}",
+                    flush=True
+                )
+                send_command(candidate)
+
+    return progress
+
+
+# ==========================
+# TWO-COMPUTER MODE (MQTT)
+# ==========================
+
+def mqtt_step(command, now):
+    """Publishes the held command as a state, repeated as a heartbeat."""
+
+    global last_confirmed, published_state, last_publish
+    global broker_text, vest_presence, vest_status_text
+
+    for event in link.poll():
+
+        if event[0] == "connection":
+            broker_text = (
+                "connected" if event[1]
+                else f"disconnected ({event[2]})"
+            )
+            print(f"MQTT: {broker_text}", flush=True)
+
+        elif event[0] == "presence":
+            vest_presence = event[1]
+            print(f"MQTT: vest {vest_presence}", flush=True)
+
+        elif event[0] == "status":
+            vest_status_text = (
+                f"{event[1].get('state', '?')} "
+                f"({event[1].get('reason', '?')})"
+            )
+
+    last_confirmed = (
+        "EMERGENCY_STOP" if estop_latched
+        else tracker.update(command, now)
+    )
+
+    # Publishing from the frame loop means a frozen camera or recognizer
+    # also stops the heartbeat, so the vest falls back to its safe state.
+    changed = last_confirmed != published_state
+
+    if changed or now - last_publish >= HEARTBEAT_INTERVAL:
+
+        if changed:
+            print(f"STATE: {last_confirmed}", flush=True)
+
+        link.publish_command(encoder.encode(last_confirmed))
+        published_state = last_confirmed
+        last_publish = now
+
+    return tracker.progress(now)
+
+
+if MQTT_MODE:
+
+    link = link_from_args(args, role="guide")
+    encoder = CommandEncoder()
+    tracker = HeldGestureTracker(HOLD_TIME, RESET_TIME)
+
+    published_state = None
+    last_publish = 0.0
+    estop_latched = False
+
+    broker_text = "connecting..."
+    vest_presence = "unknown"
+    vest_status_text = "-"
+
+    print(f"MQTT: connecting to {link.describe()}", flush=True)
+    link.start()
+
+else:
+
+    from sender import (
+        send_command,
+        send_heartbeat,
+        send_emergency_stop
+    )
 
 # ==========================
 # MAIN LOOP
@@ -208,6 +345,8 @@ try:
             )
 
             timestamp = time.monotonic_ns() // 1_000_000
+            timestamp = max(timestamp, last_timestamp + 1)
+            last_timestamp = timestamp
 
             result = recognizer.recognize_for_video(
                 mp_image, timestamp
@@ -217,41 +356,15 @@ try:
                 result, width, height
             )
 
+            if not MQTT_MODE:
+                send_heartbeat()
+
             now = time.monotonic()
 
-            # Reset timer when gesture changes
-            if command != candidate:
-
-                candidate = command
-                candidate_since = now
-
-            elapsed = now - candidate_since
-
-            # Rearm after a neutral gesture
-            if candidate == "NONE":
-
-                progress = 0
-
-                if elapsed >= RESET_TIME:
-                    last_sent = "NONE"
-
-            else:
-
-                progress = min(elapsed / HOLD_TIME, 1.0)
-
-                # Confirm stable gesture only once
-                if elapsed >= HOLD_TIME:
-
-                    if candidate != last_sent:
-
-                        last_sent = candidate
-                        last_confirmed = candidate
-
-                        print(
-                            f"COMMAND CONFIRMED: {candidate}",
-                            flush=True
-                        )
-                        send_command(candidate)
+            progress = (
+                mqtt_step(command, now) if MQTT_MODE
+                else single_step(command, now)
+            )
 
             # ==========================
             # DRAW HAND
@@ -297,7 +410,7 @@ try:
             cv2.rectangle(
                 frame,
                 (0, 0),
-                (width, 135),
+                (width, 195 if MQTT_MODE else 135),
                 (25, 25, 25),
                 -1
             )
@@ -314,7 +427,8 @@ try:
 
             cv2.putText(
                 frame,
-                f"Last confirmed: {last_confirmed}",
+                f"{'Sending' if MQTT_MODE else 'Last confirmed'}: "
+                f"{last_confirmed}",
                 (15, 65),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.8,
@@ -351,15 +465,56 @@ try:
                 1
             )
 
+            if MQTT_MODE:
+
+                vest_ok = vest_presence == "online"
+
+                cv2.putText(
+                    frame,
+                    f"Broker: {broker_text} | Vest: {vest_presence}",
+                    (15, 157),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (0, 255, 0) if vest_ok else (0, 0, 255),
+                    1
+                )
+
+                cv2.putText(
+                    frame,
+                    f"Vest status: {vest_status_text}",
+                    (15, 182),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 255, 255),
+                    1
+                )
+
             cv2.imshow(
                 "Remote Haptic Guide - Gesture Control",
                 frame
             )
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("e"):
+
+                if MQTT_MODE:
+                    if not estop_latched:
+                        estop_latched = True
+                        print(
+                            "EMERGENCY STOP - MOVEMENT LOCKED",
+                            flush=True
+                        )
+                else:
+                    send_emergency_stop()
+
+            elif key == ord("q"):
                 break
 
 finally:
 
     cap.release()
     cv2.destroyAllWindows()
+
+    if MQTT_MODE:
+        link.close()
