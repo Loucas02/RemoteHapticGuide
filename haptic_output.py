@@ -50,9 +50,7 @@ class BhapticsOutput:
         """Initializes the SDK; blocks until done. Exits on failure."""
         try:
             initialized = self._submit(
-                self.sdk.registry_and_initialize(
-                    self.app_id, self.api_key, ""
-                )
+                self._initialize()
             ).result(INIT_TIMEOUT)
         except Exception as error:
             raise SystemExit(f"bHaptics SDK initialization error: {error}")
@@ -64,6 +62,17 @@ class BhapticsOutput:
             )
 
         self.healthy = True
+
+    # SDK calls must be made inside self.loop: the SDK looks up the running
+    # event loop when it is called, not when it is awaited.
+    async def _initialize(self):
+        return await self.sdk.registry_and_initialize(
+            self.app_id, self.api_key, ""
+        )
+
+    async def _close(self):
+        await self.sdk.stop_all()
+        await self.sdk.close()
 
     async def _play(self, command):
         try:
@@ -100,8 +109,7 @@ class BhapticsOutput:
 
     def close(self):
         try:
-            self._submit(self._stop()).result(2.0)
-            self._submit(self.sdk.close()).result(2.0)
+            self._submit(self._close()).result(4.0)
         except Exception:
             pass
         finally:
