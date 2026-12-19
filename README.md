@@ -4,7 +4,7 @@ A gesture-based remote navigation prototype that translates hand gestures into d
 
 **Academic project** · MSc in Human–Computer Interaction · University of Patras · Interactive Technologies · Academic year 2026–2027
 
-**Current status (13 December 2026):** Working end-to-end software prototype. The guide and walker can run on one computer (UDP, with heartbeat, acknowledgments and emergency-stop locks) or on two computers (MQTT through a cloud broker, with heartbeat, link-loss STOP and a latched emergency stop). The walker application drives a virtual on-screen vest, the real vest through the official bHaptics SDK, or both. Physical hardware testing and participant evaluation are pending.
+**Current status (19 December 2026):** Working end-to-end prototype, tried in the laboratory on the physical bHaptics vest with two computers (Section 9.5). The guide and walker can run on one computer (UDP, with heartbeat, acknowledgments and emergency-stop locks) or on two computers (MQTT through a cloud broker, with heartbeat, link-loss STOP and a latched emergency stop). The walker application drives a virtual on-screen vest, the real vest through the official bHaptics SDK, or both. A formal participant evaluation has not been carried out.
 
 ## Quick start
 
@@ -28,11 +28,11 @@ python gesture_control.py --mode mqtt       # guide computer
 
 The project explores how a human guide can communicate navigation instructions to a walker without relying on visual or verbal feedback. The guide performs hand gestures in front of a webcam. The system recognizes the gestures, validates their stability, transmits commands over UDP (one computer) or MQTT (two computers), and maps the commands to distinct haptic patterns.
 
-The intended final system uses a bHaptics TactSuit Pro vest. Four custom patterns have been created in the official bHaptics Designer, mapped to events in the Developer Portal, deployed and successfully requested from Python. The official Player Visualizer has been used to verify visual playback without the physical vest.
+The system uses a bHaptics TactSuit Pro vest. Four custom patterns have been created in the official bHaptics Designer, mapped to events in the Developer Portal, deployed and successfully requested from Python. The patterns were first verified in the official Player Visualizer and then played on the physical vest.
 
 The Tkinter virtual vest and the bHaptics SDK are two outputs of the same walker application (`vest.py --output virtual|bhaptics|both`), so the full system can be tested without the physical vest or the bHaptics Player.
 
-The main design objective is to create distinct, intuitive haptic cues that can be recognized quickly and with minimal cognitive effort. This objective has not yet been validated with participants.
+The main design objective is to create distinct, intuitive haptic cues that can be recognized quickly and with minimal cognitive effort. Beyond the informal laboratory trial in Section 9.5, this objective has not been validated with participants.
 
 ## 2. System Architecture
 
@@ -57,7 +57,7 @@ flowchart TD
         G --> I[Official bHaptics Python SDK]
         I --> P[bHaptics Player]
         P --> V[Official Visualizer - tested]
-        P -.-> T[Physical TactSuit Pro - pending validation]
+        P --> T[Physical TactSuit Pro - tested in the lab]
     end
 ```
 
@@ -110,7 +110,7 @@ The official patterns were created in bHaptics Designer and deployed as four nam
 
 `EMERGENCY_STOP` and the connection-loss fail-safe use the same `navigate_stop` event as the ordinary STOP gesture. Their control behavior differs because they also activate a movement lock.
 
-The durations above reflect the official Designer patterns. The on-screen virtual vest uses the earlier 550 ms left/right patterns (150 ms pause) and 600 ms forward pattern (150 ms per row). Synchronizing these implementations is planned. The simulator represents 32 schematic motor locations, with 16 on the front and 16 on the back. Its layout is not an authoritative hardware motor-index map. The actual motor mapping, intensity, timing, comfort and perceptual distinguishability require validation with the physical vest.
+The durations above reflect the official Designer patterns. The on-screen virtual vest uses the earlier 550 ms left/right patterns (150 ms pause) and 600 ms forward pattern (150 ms per row). Synchronizing these implementations is planned. The simulator represents 32 schematic motor locations, with 16 on the front and 16 on the back. Its layout is not an authoritative hardware motor-index map. The patterns have been played on the physical vest, but intensity, timing, comfort and perceptual distinguishability have not been measured systematically.
 
 ## 5. Technologies
 
@@ -327,7 +327,7 @@ A gesture is active only while it is held (Section 9.3). The guide's camera wind
 | `Q` (guide camera window) | Close the guide |
 | Close the vest window | Close the walker application and the SDK connection |
 
-The camera window must have focus for `E` and `Q`. After any safety lock (emergency STOP, or link loss in one-computer mode), restarting the guide alone does not clear the vest's lock. For the current **software-only test procedure**, restart both applications after verifying that it is appropriate to resume. A dedicated reset and re-arming workflow is planned.
+The camera window must have focus for `E` and `Q`. After any safety lock (emergency STOP, or link loss in one-computer mode), restarting the guide alone does not clear the vest's lock. To clear the lock, restart both applications after verifying that it is appropriate to resume. A dedicated reset and re-arming workflow is planned.
 
 ### 8.5 Testing without a camera or vest
 
@@ -449,6 +449,12 @@ The latest checks included successful SDK initialization, all four official even
 
 The count combines successive, partly overlapping manual test suites on the local development setup. It is not a formal accuracy benchmark, statistical reliability estimate, automated test-suite result, physical hardware validation, usability study or evidence of safe real-world navigation. Legacy simulator and initial UDP results refer to their earlier implementations, not compatibility with the current protocol.
 
+### 9.5 Laboratory trial with the physical vest
+
+After the software checks above, the full system was tried in the laboratory with the physical bHaptics vest and two computers, one running the camera and gesture recognition and the other driving the vest. A person wearing the vest walked across the room with their eyes closed and avoided a chair by following the guide's haptic commands.
+
+This was an informal functional trial. The walker and the guide were both team members, and the walker did not touch the chair. Completion time and structured participant feedback were not recorded, and no comparison with spoken guidance was made.
+
 ## 10. Planned Evaluation
 
 The assignment requires comparing haptic guidance with spoken guidance using a fixed laboratory route with 3–4 obstacles and 3–5 pairs of participants.
@@ -457,7 +463,7 @@ The primary planned measures are route completion time and number of obstacle co
 
 A proposed within-subjects design would allow each pair to experience both guidance conditions, with counterbalanced condition order where feasible. The final protocol will be established before data collection.
 
-Physical trials require prior hardware and safety validation, soft obstacles, an independent safety spotter with an independent means of stopping the participant, and immediate intervention when necessary. Do not use the current prototype to guide a person who cannot see. Complete controlled hardware checks, fault-injection tests and stationary perceptual pilot tests before considering supervised walking trials.
+Further walking trials should use soft obstacles, an independent safety spotter with an independent means of stopping the participant, and immediate intervention when necessary. Do not use the prototype as a real mobility aid, or outside a controlled, supervised setting. Stationary perceptual tests and fault-injection tests should precede a full study.
 
 ## 11. Roadmap
 
@@ -488,18 +494,19 @@ Physical trials require prior hardware and safety validation, soft obstacles, an
 
 ### Hardware and evaluation milestones
 
-- [ ] Connect and test the physical bHaptics TactSuit Pro
+- [x] Connect and test the physical bHaptics TactSuit Pro
+- [x] Informal walking trial with two computers and one obstacle
 - [ ] Validate motor mapping, direction, timing, intensity and device disconnection
 - [ ] Stationary perceptual pilot testing and pattern refinement
-- [ ] Validate safety procedures before supervised walking trials
+- [ ] Validate safety procedures before a participant study
 - [ ] Experimental comparison with spoken guidance
 - [ ] Results analysis, final report and presentation
 
 ## 12. Team
 
-Developed by a three-member student team for the Interactive Technologies course of the MSc in Human–Computer Interaction, University of Patras.
+Developed by Loukas Prodromou, Elli Sarantopoulou, Konstantinos Syrokostas and Natalia Kalliopi Zapanti for the Interactive Technologies course of the MSc in Human–Computer Interaction, University of Patras.
 
-Repository owner: [Loucas02](https://github.com/Loucas02). Additional contributor names can be added by the team.
+Repository owner: [Loucas02](https://github.com/Loucas02).
 
 ## 13. Resources
 
