@@ -25,3 +25,6 @@ Desktop.ini
 
 # Downloaded MediaPipe model
 gesture_recognizer.task
+
+# Assignment files
+assignment/
